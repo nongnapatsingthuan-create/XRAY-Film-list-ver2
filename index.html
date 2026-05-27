@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Film Audit Dashboard</title>
+  
+  <!-- =======================================================================
+       คำแนะนำสำหรับการใช้งานบน Google Apps Script (GAS)
+       =======================================================================
+       1. สร้างไฟล์ Code.gs และคัดลอกโค้ดนี้ไปวาง:
+          function doGet() {
+            return HtmlService.createHtmlOutputFromFile('Index')
+              .setTitle('Film Audit Dashboard')
+              .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+              .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+          }
+       
+       2. สร้างไฟล์ HTML ชื่อ Index.html แล้ววางโค้ดทั้งหมดของไฟล์นี้ลงไป
+       3. กด Deploy > New Deployment > เลือกประเภท Web App
+  ======================================================================== -->
+
+  <!-- Tailwind CSS สำหรับตกแต่ง UI -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- FontAwesome สำหรับไอคอน -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  
+  <!-- Google Fonts: Noto Sans Thai -->
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  
+  <!-- React & ReactDOM -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  
+  <!-- Babel สำหรับคอมไพล์ JSX ในเบราว์เซอร์ (เหมาะสำหรับ GAS) -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    body { font-family: 'Noto Sans Thai', sans-serif; }
+    /* ซ่อน Scrollbar แต่ยังเลื่อนได้ */
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useMemo, useEffect } = React;
+
+    // --- Mock Data (จำลองข้อมูลจากไฟล์ CSV) ---
+    const initialData = [
+      { id: 1, date: '2025-09-18', checked: true, checker: 'นงนภัส', remark: '-' },
+      { id: 2, date: '2025-09-19', checked: true, checker: 'นงนภัส', remark: '-' },
+      { id: 3, date: '2025-10-01', checked: true, checker: 'นงนภัส', remark: 'HN 550193514 ไม่ได้ flip ภาพ Rt.Knee (แก้แล้ว)' },
+      { id: 4, date: '2025-10-02', checked: true, checker: 'นงนภัส', remark: '-' },
+      { id: 6, date: '2026-02-26', checked: true, checker: 'นงนภัส', remark: 'เลข Assession ซ้ำกัน HN540191961 (แก้ไขแล้ว)' },
+      { id: 7, date: '2026-02-27', checked: true, checker: 'นงนภัส', remark: 'ไม่ได้ใส่ Marker Abdomen upright (แก้ไขแล้ว)' },
+      { id: 8, date: '2026-03-21', checked: true, checker: 'นงนภัส', remark: 'HN490022683 เลข Accession ซ้ำกัน' },
+      { id: 9, date: '2026-05-01', checked: true, checker: 'นงนภัส', remark: '-' },
+      { id: 10, date: '2026-05-07', checked: true, checker: 'นงนภัส', remark: 'HN 660324306 Motion Artifact ชัด' },
+    ];
+
+    const App = () => {
+      const [activeMenu, setActiveMenu] = useState('dashboard');
+      const [data, setData] = useState(initialData);
+      const [isLoading, setIsLoading] = useState(false);
+
+      // --- States สำหรับการ Filter ---
+      const [filterMonthYear, setFilterMonthYear] = useState('all');
+      const [filterChecker, setFilterChecker] = useState('all');
+      const [filterRemark, setFilterRemark] = useState('');
+      const [showOnlyProblems, setShowOnlyProblems] = useState(false);
+      const [showUnrecordedDays, setShowUnrecordedDays] = useState(false); // ฟิลเตอร์วันไม่มีบันทึก
+
+      // --- States สำหรับฟอร์มเพิ่มข้อมูล ---
+      const [newDate, setNewDate] = useState(new Date().toISOString().split('T')[0]);
+      const [newStatus, setNewStatus] = useState(true);
+      const [newChecker, setNewChecker] = useState('นงนภัส');
+      const [newRemark, setNewRemark] = useState('-');
+
+      // --- States สำหรับแก้ไขข้อมูล (Edit Modal) ---
+      const [editingRecord, setEditingRecord] = useState(null);
+
+      // --- Helper Functions ---
+      // เช็คว่าเป็นเคสมีปัญหาหรือไม่
+      const isProblem = (item) => {
+        const hasRemarkProblem = item.remark && item.remark.trim() !== '-' && item.remark.trim() !== '';
+        return !item.checked || hasRemarkProblem;
+      };
+
+      // ดึงรายการเดือน/ปีทั้งหมดที่มีในข้อมูลสำหรับ Dropdown (เรียงจากล่าสุดไปเก่า)
+      const availableMonths = useMemo(() => {
+        const months = new Set(data.map(item => item.date.substring(0, 7)));
+        return Array.from(months).sort().reverse();
+      }, [data]);
+
+      // ดึงรายชื่อผู้เช็คทั้งหมดสำหรับ Dropdown
+      const availableCheckers = useMemo(() => {
+        const checkers = new Set(data.map(item => item.checker).filter(c => c));
+        return Array.from(checkers).sort();
+      }, [data]);
+
+      // --- Data Filtering Logic (ข้อมูลที่บันทึกแล้ว) ---
+      const filteredData = useMemo(() => {
+        return data.filter(item => {
+          const matchMonth = filterMonthYear === 'all' || item.date.startsWith(filterMonthYear);
+          const matchChecker = filterChecker === 'all' || item.checker === filterChecker;
+          const matchRemark = item.remark.toLowerCase().includes(filterRemark.toLowerCase());
+          const matchProblem = showOnlyProblems ? isProblem(item) : true;
+          return matchMonth && matchChecker && matchRemark && matchProblem;
+        }).sort((a, b) => new Date(b.date) - new Date(a.date));
+      }, [data, filterMonthYear, filterChecker, filterRemark, showOnlyProblems]);
+
+      // --- Unrecorded Days Logic (คำนวณหาวันที่ไม่มีการบันทึก) ---
+      const missingDaysData = useMemo(() => {
+        if (!showUnrecordedDays) return [];
+        
+        let startDate, endDate;
+        if (filterMonthYear !== 'all') {
+          // ถ้าเลือกเดือน ให้หาวันที่หายไปในเดือนนั้น
+          const [year, month] = filterMonthYear.split('-');
+          startDate = new Date(year, month - 1, 1);
+          endDate = new Date(year, month, 0); // วันสุดท้ายของเดือน
+        } else {
+          // ถ้าเลือกทั้งหมด ให้หาวันที่หายไประหว่างข้อมูลแรกสุดถึงล่าสุด
+          const dates = data.map(d => new Date(d.date));
+          if(dates.length === 0) return [];
+          startDate = new Date(Math.min(...dates));
+          endDate = new Date(); // ถึงวันปัจจุบัน
+        }
+
+        const missingDays = [];
+        const existingDates = new Set(data.map(d => d.date));
+        
+        for (let d = new Date(startDate); d <= endDate; d.setDate(d.getDate() + 1)) {
+          const dateStr = d.toISOString().split('T')[0];
+          if (!existingDates.has(dateStr)) {
+            missingDays.push({ date: dateStr, isMissing: true });
+          }
+        }
+        return missingDays.sort((a, b) => new Date(b.date) - new Date(a.date));
+      }, [data, filterMonthYear, showUnrecordedDays]);
+
+      // --- Dashboard Stats ---
+      const stats = useMemo(() => {
+        const total = filteredData.length;
+        const problems = filteredData.filter(d => isProblem(d)).length;
+        const completed = total - problems;
+        return { total, completed, problems };
+      }, [filteredData]);
+
+      // --- Functions สำหรับจัดการข้อมูล ---
+      const handleAddRecord = (e) => {
+        e.preventDefault();
+        if (!newDate) return;
+        
+        setIsLoading(true);
+        const newRecord = {
+          id: Date.now(), // ใน GAS ควรใช้ row number หรือ ID จาก backend
+          date: newDate,
+          checked: newStatus,
+          checker: newChecker || 'ไม่ระบุ',
+          remark: newRemark || '-'
+        };
+
+        setTimeout(() => {
+          setData([...data, newRecord]);
+          setIsLoading(false);
+          setActiveMenu('table'); // กลับไปหน้าตาราง
+          
+          setNewStatus(true);
+          setNewRemark('-');
+        }, 500);
+      };
+
+      const handleUpdateRecord = (e) => {
+        e.preventDefault();
+        setIsLoading(true);
+        setTimeout(() => {
+          setData(prev => prev.map(item => item.id === editingRecord.id ? editingRecord : item));
+          setEditingRecord(null); // ปิด modal
+          setIsLoading(false);
+        }, 500);
+      };
+
+      // ฟังก์ชันพรีฟิลข้อมูลเพื่อข้ามไปหน้า Add เร็วๆ
+      const jumpToAddRecordForDate = (dateStr) => {
+        setNewDate(dateStr);
+        setNewStatus(true);
+        setNewRemark('-');
+        setActiveMenu('add');
+      };
+
+      // ฟอร์แมตวันที่แบบไทย
+      const formatThaiDate = (dateStr) => {
+        const date = new Date(dateStr);
+        const months = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+        return `${date.getDate()} ${months[date.getMonth()]} ${date.getFullYear() + 543}`;
+      };
+
+      // ฟอร์แมตเดือน/ปี
+      const formatMonthYear = (ymStr) => {
+        const [year, month] = ymStr.split('-');
+        const months = ["มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"];
+        return `${months[parseInt(month)-1]} ${parseInt(year) + 543}`;
+      };
+
+      // --- Components ย่อย ---
+      const SidebarItem = ({ id, icon, label }) => (
+        <button
+          onClick={() => setActiveMenu(id)}
+          className={`w-full flex items-center space-x-3 px-4 py-3 rounded-xl transition-all duration-200 mb-2 ${
+            activeMenu === id 
+              ? 'bg-blue-600 text-white shadow-md shadow-blue-200' 
+              : 'text-slate-500 hover:bg-blue-50 hover:text-blue-600'
+          }`}
+        >
+          <i className={`fas ${icon} w-5 text-center ${activeMenu === id ? 'text-white' : 'text-slate-400'}`}></i>
+          <span className="font-medium text-sm">{label}</span>
+        </button>
+      );
+
+      // สร้างปฏิทินสถานะรายวัน
+      const renderCalendar = () => {
+        if (filterMonthYear === 'all') {
+          return (
+            <div className="h-64 flex items-center justify-center text-slate-400 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+              <i className="fas fa-calendar-alt mr-2 text-xl"></i> กรุณาเลือกเดือนในตัวกรองด้านบนเพื่อดูปฏิทินสถานะ
+            </div>
+          );
+        }
+
+        const [year, month] = filterMonthYear.split('-');
+        const daysInMonth = new Date(year, month, 0).getDate();
+        
+        return (
+          <div className="grid grid-cols-7 gap-2">
+            {['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'].map(day => (
+              <div key={day} className="text-center text-xs font-semibold text-slate-400 pb-2">{day}</div>
+            ))}
+            {/* หาช่องว่างของวันแรกในเดือน */}
+            {Array.from({ length: new Date(year, month - 1, 1).getDay() }).map((_, i) => (
+              <div key={`empty-${i}`}></div>
+            ))}
+            
+            {Array.from({ length: daysInMonth }, (_, i) => {
+              const dayNum = i + 1;
+              const dayStr = dayNum.toString().padStart(2, '0');
+              const dateString = `${filterMonthYear}-${dayStr}`;
+              
+              const recordsForDay = filteredData.filter(d => d.date === dateString);
+              const isRecorded = recordsForDay.length > 0;
+              const hasProblem = recordsForDay.some(d => isProblem(d));
+              
+              let bgClass = "bg-slate-100 text-slate-400 border-slate-200"; // ยังไม่บันทึก
+              let icon = "";
+              
+              if (isRecorded) {
+                if (hasProblem) {
+                  bgClass = "bg-rose-100 text-rose-700 border-rose-300 font-bold shadow-sm"; // มีปัญหา
+                  icon = <i className="fas fa-exclamation-circle text-xs absolute top-1 right-1"></i>;
+                } else {
+                  bgClass = "bg-emerald-100 text-emerald-700 border-emerald-300 font-bold shadow-sm"; // ปกติ
+                  icon = <i className="fas fa-check text-xs absolute top-1 right-1"></i>;
+                }
+              }
+
+              return (
+                <div 
+                  key={i} 
+                  className={`relative aspect-square rounded-lg flex flex-col items-center justify-center border transition-all hover:scale-105 cursor-pointer ${bgClass}`}
+                  title={isRecorded ? (hasProblem ? 'พบปัญหา' : 'ปกติ/ผ่านเกณฑ์') : 'ยังไม่ได้บันทึก - คลิกเพื่อบันทึก'}
+                  onClick={() => { if(!isRecorded) jumpToAddRecordForDate(dateString) }}
+                >
+                  {icon}
+                  <span className="text-sm">{dayNum}</span>
+                </div>
+              )
+            })}
+          </div>
+        );
+      };
+
+      return (
+        <div className="flex h-screen bg-slate-50 overflow-hidden relative">
+          
+          {/* Sidebar */}
+          <aside className="w-64 bg-white border-r border-slate-200 p-6 flex flex-col shadow-sm z-10 hidden md:flex">
+            <div className="flex items-center space-x-3 mb-10">
+              <div className="w-10 h-10 bg-gradient-to-br from-blue-600 to-indigo-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-200 text-white">
+                <i className="fas fa-x-ray text-xl"></i>
+              </div>
+              <div>
+                <h1 className="text-xl font-bold text-slate-800">Film Audit</h1>
+                <p className="text-xs text-slate-400 font-medium">GAS Web Application</p>
+              </div>
+            </div>
+
+            <nav className="flex-1">
+              <SidebarItem id="dashboard" icon="fa-chart-pie" label="ภาพรวม (Dashboard)" />
+              <SidebarItem id="table" icon="fa-table" label="ข้อมูล (Data Table)" />
+              <SidebarItem id="add" icon="fa-plus-circle" label="บันทึกข้อมูลใหม่ (Add)" />
+            </nav>
+          </aside>
+
+          {/* Main Content */}
+          <main className="flex-1 p-4 md:p-8 overflow-y-auto no-scrollbar relative w-full">
+            
+            {/* === DASHBOARD VIEW === */}
+            {activeMenu === 'dashboard' && (
+              <div className="max-w-6xl mx-auto animate-[fadeIn_0.5s_ease-out]">
+                <header className="mb-8">
+                  <h2 className="text-3xl font-bold text-slate-800 tracking-tight">ภาพรวมข้อมูล</h2>
+                  <p className="text-slate-500 mt-1">สรุปผลการตรวจสอบฟิล์มนอกเวลาและปัญหาที่พบ</p>
+                </header>
+
+                {/* Filter สำหรับ Dashboard */}
+                <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 flex items-center space-x-4 mb-8">
+                  <div className="w-10 h-10 rounded-full bg-blue-50 flex items-center justify-center text-blue-500">
+                    <i className="fas fa-filter"></i>
+                  </div>
+                  <select 
+                    className="bg-slate-50 border border-slate-200 text-slate-700 rounded-lg px-4 py-2.5 outline-none focus:ring-2 focus:ring-blue-500 text-sm font-medium min-w-[200px]"
+                    value={filterMonthYear}
+                    onChange={(e) => setFilterMonthYear(e.target.value)}
+                  >
+                    <option value="all">ดูข้อมูลรวมทุกเดือน</option>
+                    {availableMonths.map(ym => (
+                      <option key={ym} value={ym}>ประจำเดือน {formatMonthYear(ym)}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Stats Cards */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+                  <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200 relative overflow-hidden group hover:-translate-y-1 transition-transform">
+                    <div className="flex items-center space-x-4 relative z-10">
+                      <div className="w-14 h-14 bg-blue-100 rounded-2xl flex items-center justify-center text-blue-600">
+                        <i className="fas fa-file-medical text-2xl"></i>
+                      </div>
+                      <div>
+                        <p className="text-sm font-semibold text-slate-500">ฟิล์มที่ตรวจทั้งหมด</p>
+                        <p className="text-3xl font-bold text-slate-800 mt-1">{stats.total}</p>
+                      </div>
+                    </div>
+                    <div className="absolute -right-4 -bottom-4 text-blue-50 opacity-50 group-hover:scale-110 transition-transform duration-300 z-0">
+                      <i className="fas fa-file-medical text-9xl"></i>
+                    </div>
+                  </div>
+                  
+                  <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200 relative overflow-hidden group hover:-translate-y-1 transition-transform">
+                    <div className="flex items-center space-x-4 relative z-10">
+                      <div className="w-14 h-14 bg-emerald-100 rounded-2xl flex items-center justify-center text-emerald-600">
+                        <i className="fas fa-check-circle text-2xl"></i>
+                      </div>
+                      <div>
+                        <p className="text-sm font-semibold text-slate-500">ปกติ / ผ่านเกณฑ์</p>
+                        <p className="text-3xl font-bold text-slate-800 mt-1">{stats.completed}</p>
+                      </div>
+                    </div>
+                    <div className="absolute -right-4 -bottom-4 text-emerald-50 opacity-50 group-hover:scale-110 transition-transform duration-300 z-0">
+                      <i className="fas fa-check-circle text-9xl"></i>
+                    </div>
+                  </div>
+
+                  <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200 relative overflow-hidden group hover:-translate-y-1 transition-transform">
+                    <div className="flex items-center space-x-4 relative z-10">
+                      <div className="w-14 h-14 bg-rose-100 rounded-2xl flex items-center justify-center text-rose-600">
+                        <i className="fas fa-exclamation-triangle text-2xl"></i>
+                      </div>
+                      <div>
+                        <p className="text-sm font-semibold text-slate-500">พบปัญหา / มีหมายเหตุ</p>
+                        <p className="text-3xl font-bold text-slate-800 mt-1">{stats.problems}</p>
+                      </div>
+                    </div>
+                    <div className="absolute -right-4 -bottom-4 text-rose-50 opacity-50 group-hover:scale-110 transition-transform duration-300 z-0">
+                      <i className="fas fa-exclamation-triangle text-9xl"></i>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {/* Daily Status Calendar */}
+                  <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                    <div className="flex items-center justify-between mb-6">
+                      <h3 className="text-lg font-bold text-slate-800 flex items-center">
+                        <i className="far fa-calendar-check mr-2 text-indigo-500"></i>
+                        สถานะการบันทึกรายวัน
+                      </h3>
+                      {filterMonthYear !== 'all' && (
+                        <span className="text-xs font-medium text-slate-500 bg-slate-100 px-3 py-1 rounded-full">
+                          {formatMonthYear(filterMonthYear)}
+                        </span>
+                      )}
+                    </div>
+                    
+                    {renderCalendar()}
+
+                    <div className="mt-6 flex flex-wrap items-center justify-center gap-4 text-xs font-medium text-slate-500 border-t border-slate-100 pt-4">
+                      <div className="flex items-center"><div className="w-3 h-3 rounded bg-emerald-400 mr-2 shadow-sm"></div> บันทึกแล้ว (ปกติ)</div>
+                      <div className="flex items-center"><div className="w-3 h-3 rounded bg-rose-400 mr-2 shadow-sm"></div> บันทึกแล้ว (พบปัญหา)</div>
+                      <div className="flex items-center"><div className="w-3 h-3 rounded bg-slate-200 border border-slate-300 mr-2 cursor-pointer hover:bg-slate-300 transition-colors"></div> ยังไม่บันทึก (คลิกที่ปฏิทินเพื่อเพิ่ม)</div>
+                    </div>
+                  </div>
+
+                  {/* Doughnut Chart (CSS Based for zero dependency) */}
+                  <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 flex flex-col">
+                     <h3 className="text-lg font-bold text-slate-800 mb-6 flex items-center">
+                       <i className="fas fa-chart-pie mr-2 text-blue-500"></i> สัดส่วนคุณภาพฟิล์ม
+                     </h3>
+                     <div className="flex-1 flex flex-col justify-center items-center py-4">
+                        {stats.total === 0 ? (
+                          <div className="text-slate-400 text-center">
+                            <i className="fas fa-inbox text-4xl mb-3 block opacity-20"></i>
+                            ไม่มีข้อมูลในช่วงเวลานี้
+                          </div>
+                        ) : (
+                          <>
+                            <div className="relative w-48 h-48 mb-8 drop-shadow-md">
+                              <div 
+                                className="absolute inset-0 rounded-full"
+                                style={{
+                                  background: `conic-gradient(#10b981 ${(stats.completed/stats.total)*360}deg, #f43f5e 0deg)`
+                                }}
+                              ></div>
+                              <div className="absolute inset-5 bg-white rounded-full flex flex-col items-center justify-center shadow-inner">
+                                <span className="text-4xl font-black text-slate-800 tracking-tighter">
+                                  {Math.round((stats.completed/stats.total)*100)}%
+                                </span>
+                                <span className="text-xs font-bold text-slate-400 uppercase tracking-widest mt-1">ผ่านเกณฑ์</span>
+                              </div>
+                            </div>
+                            
+                            <div className="w-full space-y-5 px-4">
+                              <div>
+                                <div className="flex justify-between text-sm mb-2">
+                                  <span className="font-bold text-emerald-600 flex items-center"><i className="fas fa-circle text-[8px] mr-2"></i> ปกติ</span>
+                                  <span className="font-bold text-slate-700">{stats.completed} รายการ</span>
+                                </div>
+                                <div className="w-full bg-slate-100 rounded-full h-2.5 shadow-inner overflow-hidden">
+                                  <div className="bg-emerald-500 h-full rounded-full transition-all duration-1000" style={{ width: `${(stats.completed/stats.total)*100}%` }}></div>
+                                </div>
+                              </div>
+                              <div>
+                                <div className="flex justify-between text-sm mb-2">
+                                  <span className="font-bold text-rose-600 flex items-center"><i className="fas fa-circle text-[8px] mr-2"></i> พบปัญหา</span>
+                                  <span className="font-bold text-slate-700">{stats.problems} รายการ</span>
+                                </div>
+                                <div className="w-full bg-slate-100 rounded-full h-2.5 shadow-inner overflow-hidden">
+                                  <div className="bg-rose-500 h-full rounded-full transition-all duration-1000" style={{ width: `${(stats.problems/stats.total)*100}%` }}></div>
+                                </div>
+                              </div>
+                            </div>
+                          </>
+                        )}
+                     </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* === DATA TABLE VIEW === */}
+            {activeMenu === 'table' && (
+              <div className="max-w-6xl mx-auto h-full flex flex-col animate-[fadeIn_0.5s_ease-out]">
+                <header className="mb-6">
+                  <h2 className="text-3xl font-bold text-slate-800 tracking-tight">จัดการตารางข้อมูล</h2>
+                  <p className="text-slate-500 mt-1">ดู, ค้นหา, กรอง และแก้ไขข้อมูลผลการตรวจสอบฟิล์ม</p>
+                </header>
+
+                {/* Filter Bar */}
+                <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 mb-6 flex flex-col lg:flex-row gap-4 lg:items-center justify-between">
+                  <div className="flex flex-wrap gap-3 items-center">
+                    
+                    {/* Filter Month */}
+                    <div className="relative">
+                      <i className="far fa-calendar-alt absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"></i>
+                      <select 
+                        className="bg-slate-50 border border-slate-200 text-slate-700 rounded-lg pl-9 pr-8 py-2.5 outline-none focus:ring-2 focus:ring-blue-500 text-sm font-medium appearance-none"
+                        value={filterMonthYear}
+                        onChange={(e) => setFilterMonthYear(e.target.value)}
+                      >
+                        <option value="all">ทุกเดือน</option>
+                        {availableMonths.map(ym => (
+                          <option key={ym} value={ym}>{formatMonthYear(ym)}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* Filter Checker (Disabled if showing missing days) */}
+                    <div className="relative">
+                      <i className="far fa-user absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"></i>
+                      <select 
+                        className="bg-slate-50 border border-slate-200 text-slate-700 rounded-lg pl-9 pr-8 py-2.5 outline-none focus:ring-2 focus:ring-blue-500 text-sm font-medium appearance-none disabled:opacity-50"
+                        value={filterChecker}
+                        onChange={(e) => setFilterChecker(e.target.value)}
+                        disabled={showUnrecordedDays}
+                      >
+                        <option value="all">ผู้เช็คทุกคน</option>
+                        {availableCheckers.map(c => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* Search Remark (Disabled if showing missing days) */}
+                    <div className="relative hidden md:block">
+                      <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"></i>
+                      <input 
+                        type="text" 
+                        placeholder="ค้นหาหมายเหตุ..." 
+                        className="bg-slate-50 border border-slate-200 text-slate-700 rounded-lg pl-9 pr-4 py-2.5 outline-none focus:ring-2 focus:ring-blue-500 text-sm w-48 lg:w-64 transition-all focus:w-72 disabled:opacity-50"
+                        value={filterRemark}
+                        onChange={(e) => setFilterRemark(e.target.value)}
+                        disabled={showUnrecordedDays}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Toggle Filters */}
+                  <div className="flex flex-wrap gap-3">
+                    {/* Toggle Problems Only */}
+                    <label className={`flex items-center space-x-2 cursor-pointer group bg-slate-50 px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-100 transition-colors ${showUnrecordedDays ? 'opacity-50 pointer-events-none' : ''}`}>
+                      <span className="text-xs lg:text-sm font-bold text-slate-600 group-hover:text-slate-800">ฟิล์มมีปัญหา</span>
+                      <div className="relative">
+                        <input 
+                          type="checkbox" 
+                          className="sr-only" 
+                          checked={showOnlyProblems}
+                          onChange={() => setShowOnlyProblems(!showOnlyProblems)}
+                        />
+                        <div className={`block w-9 h-5 rounded-full transition-colors ${showOnlyProblems ? 'bg-rose-500' : 'bg-slate-300'}`}></div>
+                        <div className={`dot absolute left-1 top-1 bg-white w-3 h-3 rounded-full transition-transform ${showOnlyProblems ? 'transform translate-x-4' : ''}`}></div>
+                      </div>
+                    </label>
+
+                    {/* Toggle Missing Days */}
+                    <label className="flex items-center space-x-2 cursor-pointer group bg-slate-50 px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-100 transition-colors">
+                      <span className="text-xs lg:text-sm font-bold text-slate-600 group-hover:text-slate-800">วันที่ยังไม่บันทึก</span>
+                      <div className="relative">
+                        <input 
+                          type="checkbox" 
+                          className="sr-only" 
+                          checked={showUnrecordedDays}
+                          onChange={() => {
+                            setShowUnrecordedDays(!showUnrecordedDays);
+                            if (!showUnrecordedDays) setShowOnlyProblems(false); // ปิด filter ปัญหา หากดูวันไม่บันทึก
+                          }}
+                        />
+                        <div className={`block w-9 h-5 rounded-full transition-colors ${showUnrecordedDays ? 'bg-amber-500' : 'bg-slate-300'}`}></div>
+                        <div className={`dot absolute left-1 top-1 bg-white w-3 h-3 rounded-full transition-transform ${showUnrecordedDays ? 'transform translate-x-4' : ''}`}></div>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Table */}
+                <div className="bg-white rounded-2xl shadow-sm border border-slate-200 flex-1 overflow-hidden flex flex-col">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-100/50 border-b border-slate-200 text-slate-500 text-sm uppercase tracking-wider">
+                          <th className="p-4 font-bold w-40">วันที่</th>
+                          <th className="p-4 font-bold text-center w-32">สถานะ</th>
+                          <th className="p-4 font-bold w-40">ผู้เช็ค</th>
+                          <th className="p-4 font-bold">หมายเหตุ / ปัญหาที่พบ</th>
+                          <th className="p-4 font-bold text-center w-24">จัดการ</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {showUnrecordedDays ? (
+                          // VIEW: แสดงวันยังไม่มีการบันทึก
+                          missingDaysData.length > 0 ? (
+                            missingDaysData.map((row, idx) => (
+                              <tr key={`missing-${idx}`} className="bg-amber-50/30 hover:bg-amber-50 transition-colors">
+                                <td className="p-4 text-sm font-bold text-amber-700 whitespace-nowrap">
+                                  {formatThaiDate(row.date)}
+                                </td>
+                                <td className="p-4 text-center">
+                                  <span className="inline-flex items-center px-2 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-700 border border-amber-200 uppercase">
+                                    ยังไม่บันทึก
+                                  </span>
+                                </td>
+                                <td className="p-4 text-sm text-slate-400 italic">-</td>
+                                <td className="p-4 text-sm text-slate-400 italic">ไม่มีข้อมูลการตรวจสอบของวันนี้</td>
+                                <td className="p-4 text-center">
+                                  <button 
+                                    onClick={() => jumpToAddRecordForDate(row.date)}
+                                    className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold py-1.5 px-3 rounded-lg shadow-sm transition-colors whitespace-nowrap"
+                                  >
+                                    <i className="fas fa-plus mr-1"></i> บันทึกเลย
+                                  </button>
+                                </td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td colSpan="5" className="p-16 text-center text-slate-400">
+                                <i className="fas fa-check-circle block text-4xl mb-4 text-emerald-400 opacity-50"></i>
+                                เยี่ยมมาก! บันทึกข้อมูลครบทุกวันแล้วในช่วงเวลานี้
+                              </td>
+                            </tr>
+                          )
+                        ) : (
+                          // VIEW: แสดงข้อมูลปกติ
+                          filteredData.length > 0 ? (
+                            filteredData.map((row) => {
+                              const problem = isProblem(row);
+                              return (
+                                <tr key={row.id} className="hover:bg-slate-50 transition-colors group">
+                                  <td className="p-4 text-sm font-medium text-slate-700 whitespace-nowrap">
+                                    {formatThaiDate(row.date)}
+                                  </td>
+                                  <td className="p-4 flex justify-center">
+                                    {problem ? (
+                                      <span className="inline-flex items-center px-3 py-1 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700 border border-rose-200">
+                                        <i className="fas fa-times-circle mr-1.5"></i> มีปัญหา
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center px-3 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-700 border border-emerald-200">
+                                        <i className="fas fa-check-circle mr-1.5"></i> ปกติ
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="p-4 text-sm text-slate-600 font-medium">
+                                    <div className="flex items-center">
+                                      <div className="w-6 h-6 rounded-full bg-slate-200 flex items-center justify-center text-[10px] font-bold text-slate-500 mr-2 uppercase">
+                                        {row.checker ? row.checker.charAt(0) : '-'}
+                                      </div>
+                                      {row.checker || '-'}
+                                    </div>
+                                  </td>
+                                  <td className="p-4 text-sm">
+                                    <span className={`px-2 py-1 rounded ${problem && row.remark !== '-' ? "bg-rose-50 text-rose-700 font-semibold border border-rose-100 block" : "text-slate-600"}`}>
+                                      {row.remark}
+                                    </span>
+                                  </td>
+                                  <td className="p-4 text-center">
+                                    <button 
+                                      onClick={() => setEditingRecord({...row})}
+                                      className="text-slate-400 hover:text-blue-600 hover:bg-blue-50 p-2 rounded-lg transition-colors"
+                                      title="แก้ไขข้อมูล"
+                                    >
+                                      <i className="fas fa-edit"></i>
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          ) : (
+                            <tr>
+                              <td colSpan="5" className="p-16 text-center text-slate-400">
+                                <i className="fas fa-search block text-4xl mb-4 opacity-20"></i>
+                                ไม่พบข้อมูลที่ตรงกับเงื่อนไขการค้นหา
+                              </td>
+                            </tr>
+                          )
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* === ADD FORM VIEW === */}
+            {activeMenu === 'add' && (
+              <div className="max-w-2xl mx-auto mt-6 animate-[fadeIn_0.5s_ease-out]">
+                <div className="bg-white rounded-3xl shadow-xl shadow-slate-200/50 overflow-hidden border border-slate-100">
+                  <div className="bg-gradient-to-r from-blue-600 to-indigo-600 p-8 text-white text-center">
+                    <div className="w-16 h-16 bg-white/20 backdrop-blur-sm rounded-full flex items-center justify-center mx-auto mb-4">
+                      <i className="fas fa-clipboard-list text-3xl"></i>
+                    </div>
+                    <h2 className="text-3xl font-extrabold tracking-tight">บันทึกเช็คลิสต์ประจำวัน</h2>
+                    <p className="text-blue-100 mt-2 font-medium">เพิ่มข้อมูลผลการตรวจสอบฟิล์มเอกซเรย์เข้าสู่ระบบฐานข้อมูล</p>
+                  </div>
+                  
+                  <form onSubmit={handleAddRecord} className="p-8 space-y-6">
+                    
+                    {/* Date */}
+                    <div>
+                      <label className="block text-sm font-bold text-slate-700 mb-2">วันที่ตรวจสอบฟิล์ม</label>
+                      <div className="relative">
+                        <i className="far fa-calendar-alt absolute left-4 top-1/2 -translate-y-1/2 text-slate-400"></i>
+                        <input 
+                          type="date" 
+                          required
+                          className="w-full bg-slate-50 border border-slate-200 text-slate-700 rounded-xl pl-12 pr-4 py-3 outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all font-medium"
+                          value={newDate}
+                          onChange={(e) => setNewDate(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Status Toggle */}
+                    <div>
+                      <label className="block text-sm font-bold text-slate-700 mb-2">สถานะความถูกต้อง (Marker/คุณภาพฟิล์ม)</label>
+                      <div className="flex space-x-4">
+                        <button
+                          type="button"
+                          onClick={() => setNewStatus(true)}
+                          className={`flex-1 flex flex-col items-center justify-center py-4 rounded-xl border-2 transition-all ${newStatus ? 'border-emerald-500 bg-emerald-50 text-emerald-700 shadow-sm' : 'border-slate-200 text-slate-400 hover:bg-slate-50 hover:border-slate-300'}`}
+                        >
+                          <i className={`fas fa-check-circle text-2xl mb-2 ${newStatus ? 'text-emerald-500' : 'text-slate-300'}`}></i>
+                          <span className="font-bold">ถูกต้อง / ปกติ</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewStatus(false)}
+                          className={`flex-1 flex flex-col items-center justify-center py-4 rounded-xl border-2 transition-all ${!newStatus ? 'border-rose-500 bg-rose-50 text-rose-700 shadow-sm' : 'border-slate-200 text-slate-400 hover:bg-slate-50 hover:border-slate-300'}`}
+                        >
+                          <i className={`fas fa-times-circle text-2xl mb-2 ${!newStatus ? 'text-rose-500' : 'text-slate-300'}`}></i>
+                          <span className="font-bold">พบปัญหา / ไม่ถูกต้อง</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Checker Name */}
+                    <div>
+                      <label className="block text-sm font-bold text-slate-700 mb-2">ชื่อผู้ตรวจสอบ</label>
+                      <div className="relative">
+                        <i className="far fa-user absolute left-4 top-1/2 -translate-y-1/2 text-slate-400"></i>
+                        <input 
+                          type="text" 
+                          required
+                          placeholder="เช่น นงนภัส"
+                          className="w-full bg-slate-50 border border-slate-200 text-slate-700 rounded-xl pl-12 pr-4 py-3 outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all font-medium"
+                          value={newChecker}
+                          onChange={(e) => setNewChecker(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Remark */}
+                    <div>
+                      <label className="block text-sm font-bold text-slate-700 mb-2 flex justify-between">
+                        หมายเหตุ
+                        {!newStatus && <span className="text-rose-500 text-xs">* กรุณาระบุปัญหาที่พบ</span>}
+                      </label>
+                      <textarea 
+                        rows="3"
+                        required={!newStatus}
+                        placeholder={!newStatus ? "ระบุปัญหา เช่น HN... ลืม Flip ภาพ หรือเกิด Motion Artifact" : "ใส่ '-' หากไม่มีหมายเหตุ"}
+                        className={`w-full bg-slate-50 border ${!newStatus && newRemark === '-' ? 'border-rose-300 focus:ring-rose-500' : 'border-slate-200 focus:ring-blue-500'} text-slate-700 rounded-xl px-4 py-3 outline-none focus:ring-2 focus:bg-white transition-all resize-none font-medium`}
+                        value={newRemark}
+                        onChange={(e) => setNewRemark(e.target.value)}
+                        onFocus={(e) => { if(e.target.value === '-' && !newStatus) setNewRemark('') }}
+                      ></textarea>
+                    </div>
+
+                    {/* Submit Button */}
+                    <div className="pt-2">
+                      <button 
+                        type="submit"
+                        disabled={isLoading}
+                        className="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white font-bold text-lg py-4 rounded-xl shadow-lg shadow-blue-200 transition-all transform hover:-translate-y-1 active:translate-y-0 flex items-center justify-center"
+                      >
+                        {isLoading ? (
+                          <><i className="fas fa-circle-notch fa-spin mr-2"></i> กำลังบันทึกข้อมูล...</>
+                        ) : (
+                          <><i className="fas fa-save mr-2"></i> บันทึกลงฐานข้อมูล</>
+                        )}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+            
+            {/* === EDIT MODAL === */}
+            {editingRecord && (
+              <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-[fadeIn_0.2s_ease-out]">
+                <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden flex flex-col max-h-[90vh]">
+                  <div className="flex justify-between items-center p-6 border-b border-slate-100 bg-slate-50/50">
+                    <h3 className="text-xl font-bold text-slate-800 flex items-center">
+                      <i className="fas fa-edit text-blue-500 mr-2"></i> แก้ไขข้อมูล
+                    </h3>
+                    <button 
+                      onClick={() => setEditingRecord(null)}
+                      className="text-slate-400 hover:text-slate-600 hover:bg-slate-200 w-8 h-8 rounded-full flex items-center justify-center transition-colors"
+                    >
+                      <i className="fas fa-times"></i>
+                    </button>
+                  </div>
+                  
+                  <form onSubmit={handleUpdateRecord} className="p-6 overflow-y-auto space-y-5">
+                    {/* Date (Readonly or Editable based on need. Usually editable) */}
+                    <div>
+                      <label className="block text-sm font-bold text-slate-700 mb-1.5">วันที่ตรวจสอบ</label>
+                      <input 
+                        type="date" 
+                        required
+                        className="w-full bg-slate-50 border border-slate-200 text-slate-700 rounded-xl px-4 py-2.5 outline-none focus:ring-2 focus:ring-blue-500 transition-all"
+                        value={editingRecord.date}
+                        onChange={(e) => setEditingRecord({...editingRecord, date: e.target.value})}
+                      />
+                    </div>
+
+                    {/* Status */}
+                    <div>
+                      <label className="block text-sm font-bold text-slate-700 mb-1.5">สถานะ</label>
+                      <div className="flex space-x-3">
+                        <button
+                          type="button"
+                          onClick={() => setEditingRecord({...editingRecord, checked: true})}
+                          className={`flex-1 flex items-center justify-center py-2.5 rounded-xl border transition-all ${editingRecord.checked ? 'border-emerald-500 bg-emerald-50 text-emerald-700 font-bold shadow-sm' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}
+                        >
+                          <i className="fas fa-check-circle mr-1.5"></i> ปกติ
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingRecord({...editingRecord, checked: false})}
+                          className={`flex-1 flex items-center justify-center py-2.5 rounded-xl border transition-all ${!editingRecord.checked ? 'border-rose-500 bg-rose-50 text-rose-700 font-bold shadow-sm' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}
+                        >
+                          <i className="fas fa-times-circle mr-1.5"></i> มีปัญหา
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Checker Name */}
+                    <div>
+                      <label className="block text-sm font-bold text-slate-700 mb-1.5">ชื่อผู้ตรวจสอบ</label>
+                      <input 
+                        type="text" 
+                        required
+                        className="w-full bg-slate-50 border border-slate-200 text-slate-700 rounded-xl px-4 py-2.5 outline-none focus:ring-2 focus:ring-blue-500 transition-all"
+                        value={editingRecord.checker}
+                        onChange={(e) => setEditingRecord({...editingRecord, checker: e.target.value})}
+                      />
+                    </div>
+
+                    {/* Remark */}
+                    <div>
+                      <label className="block text-sm font-bold text-slate-700 mb-1.5">หมายเหตุ</label>
+                      <textarea 
+                        rows="3"
+                        required={!editingRecord.checked}
+                        className="w-full bg-slate-50 border border-slate-200 text-slate-700 rounded-xl px-4 py-2.5 outline-none focus:ring-2 focus:ring-blue-500 transition-all resize-none"
+                        value={editingRecord.remark}
+                        onChange={(e) => setEditingRecord({...editingRecord, remark: e.target.value})}
+                      ></textarea>
+                    </div>
+
+                    {/* Submit */}
+                    <div className="pt-3 border-t border-slate-100 flex justify-end space-x-3">
+                      <button 
+                        type="button"
+                        onClick={() => setEditingRecord(null)}
+                        className="px-5 py-2.5 rounded-xl font-bold text-slate-500 hover:bg-slate-100 transition-colors"
+                      >
+                        ยกเลิก
+                      </button>
+                      <button 
+                        type="submit"
+                        disabled={isLoading}
+                        className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white rounded-xl font-bold shadow-md shadow-blue-200 transition-all flex items-center"
+                      >
+                        {isLoading ? <i className="fas fa-circle-notch fa-spin mr-2"></i> : <i className="fas fa-save mr-2"></i>}
+                        บันทึกการแก้ไข
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            <style>
+              {`
+                @keyframes fadeIn {
+                  from { opacity: 0; transform: translateY(10px); }
+                  to { opacity: 1; transform: translateY(0); }
+                }
+              `}
+            </style>
+
+          </main>
+        </div>
+      );
+    };
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
